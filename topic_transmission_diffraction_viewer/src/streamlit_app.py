@@ -23,6 +23,9 @@ from transmission_diffraction_viewer.workspace_figure import optical_cases, work
 READ_ERRORS = (OSError, ValueError, KeyError, TypeError, IndexError, AssertionError, BadZipFile, DecompressionError)
 RESULTS_DIR_KEY = 'results_directory'
 SELECTED_KEY = 'selected_cases'
+SCENE_LABELS = {'全部': '全部', 'sensor': '像面', 'object': '物面'}
+CASE_SEARCH_KEY = 'comparison_case_search'
+SHOW_CLEAR_KEY = 'comparison_show_clear'
 
 
 @st.cache_data(max_entries=12, show_spinner=False)
@@ -84,59 +87,133 @@ def browse_results():
 def show_local_import(paths, names, local_imports, selected_key):
     messages = {'created': '已打包并加入对比', 'updated': '已更新数据包和对比结果',
                 'reused': '已复用已有数据包并加入对比'}
-    with st.sidebar.expander('打包并导入本地结果'):
-        pending = st.multiselect('选择要导入的本地结果', list(paths), format_func=names.get)
-        if st.button('导入所选结果', disabled=not pending, type='primary', width='stretch'):
-            selected = list(st.session_state.get(selected_key, ()))
-            with st.spinner('正在检查本地结果…'):
-                for uid in pending:
-                    name = names[uid]
+    pending = st.multiselect('要打包的本地结果', list(paths), format_func=names.get, placeholder='选择结果…')
+    if st.button('打包并加入对比', disabled=not pending, type='primary', width='stretch'):
+        selected = list(st.session_state.get(selected_key, ()))
+        with st.spinner('正在检查本地结果…'):
+            for uid in pending:
+                name = names[uid]
+                try:
+                    package, state = ensure_local_package(paths[uid], name)
                     try:
-                        package, state = ensure_local_package(paths[uid], name)
-                        try:
-                            read_cached_case(package)
-                        except READ_ERRORS:
-                            if state != 'reused':
-                                raise
-                            package, state = ensure_local_package(paths[uid], name, rebuild=True)
-                            read_cached_case(package)
-                    except READ_ERRORS as error:
-                        st.error(f'{name} · 导入失败 · {error}')
-                        continue
-                    if state == 'reused' and uid in selected and uid in local_imports:
-                        st.info(f'{name} · 结果无更新，已在对比中')
-                        continue
-                    local_imports[uid] = (name, package)
-                    if uid not in selected:
-                        selected.append(uid)
-                    st.success(f'{name} · {messages[state]}')
-            st.session_state[selected_key] = selected
-        for uid in pending:
-            if uid in local_imports:
-                name, package = local_imports[uid]
-                if package.is_file():
-                    st.download_button(f'下载 {name} 的 Case 包', data=package.read_bytes,
-                                       file_name=f"{name.replace(' · ', '-')}.udc.zip",
-                                       mime='application/zip', on_click='ignore', key=f'local-download:{uid}')
+                        read_cached_case(package)
+                    except READ_ERRORS:
+                        if state != 'reused':
+                            raise
+                        package, state = ensure_local_package(paths[uid], name, rebuild=True)
+                        read_cached_case(package)
+                except READ_ERRORS as error:
+                    st.error(f'{name} · 导入失败 · {error}')
+                    continue
+                if state == 'reused' and uid in selected and uid in local_imports:
+                    st.info(f'{name} · 结果无更新，已在对比中')
+                    continue
+                local_imports[uid] = (name, package)
+                if uid not in selected:
+                    selected.append(uid)
+                st.success(f'{name} · {messages[state]}')
+        st.session_state[selected_key] = selected
+    for uid in pending:
+        if uid in local_imports:
+            name, package = local_imports[uid]
+            if package.is_file():
+                st.download_button(f'下载 {name} 的 Case 包', data=package.read_bytes,
+                                   file_name=f"{name.replace(' · ', '-')}.udc.zip",
+                                   mime='application/zip', on_click='ignore', key=f'local-download:{uid}')
+
+
+def set_case_selection(selected_key, selection):
+    st.session_state[selected_key] = list(selection)
+
+
+def toggle_case(selected_key, uid, checkbox_key):
+    selected = st.session_state[selected_key]
+    if st.session_state[checkbox_key]:
+        if uid not in selected:
+            set_case_selection(selected_key, [*selected, uid])
+    else:
+        st.session_state[selected_key] = [item for item in selected if item != uid]
+
+
+def reset_case_picker(selected_key, defaults, names):
+    set_case_selection(selected_key, defaults)
+    st.session_state[CASE_SEARCH_KEY] = ''
+    st.session_state[SHOW_CLEAR_KEY] = True
+    for uid, name in names.items():
+        st.session_state[f'name:{uid}'] = name
+
+
+def show_case_picker(names, selected_key, defaults):
+    selected = st.session_state[selected_key]
+    selected_set = set(selected)
+    with st.expander('方案与显示名称', expanded=True):
+        search = st.text_input('搜索方案或显示名称', key=CASE_SEARCH_KEY, live='500ms', icon=':material/search:',
+                               placeholder='搜索方案或显示名称', label_visibility='collapsed')
+        query = search.strip().casefold()
+        ordered = dict.fromkeys([*defaults, *names])
+        visible = [uid for uid in ordered if query in names[uid].casefold()
+                   or query in st.session_state.get(f'name:{uid}', '').casefold()]
+        with st.container(horizontal=True, vertical_alignment='center', gap='xsmall'):
+            st.button('全选搜索结果' if query else '全选方案', on_click=set_case_selection,
+                      args=(selected_key, list(dict.fromkeys([*selected, *visible]))), disabled=not visible)
+            st.button('清空方案', on_click=set_case_selection, args=(selected_key, []), disabled=not selected)
+            st.button('恢复默认', on_click=reset_case_picker, args=(selected_key, defaults, names))
+            st.session_state.setdefault(SHOW_CLEAR_KEY, True)
+            show_clear = st.checkbox('显示无遮挡参考', key=SHOW_CLEAR_KEY, persist_state='session')
+        st.caption(f'已选 {len(selected)} / {len(names)} 项' + (f' · 搜索到 {len(visible)} 项' if query else ''))
+        if not visible:
+            st.info('找不到匹配的方案。')
+            return show_clear
+
+        with st.container(height=300 if len(visible) > 6 else 'content', border=False, gap='xsmall'):
+            for start in range(0, len(visible), 2):
+                columns = st.columns(2, gap='xsmall')
+                for column, uid in zip(columns, visible[start:start + 2]):
+                    name = names[uid]
+                    checkbox_key = f'checked:{selected_key}:{uid}'
+                    name_key = f'name:{uid}'
+                    st.session_state[checkbox_key] = uid in selected_set
+                    st.session_state.setdefault(name_key, name)
+                    with column.container(border=True, gap='xxsmall'):
+                        st.checkbox(name, key=checkbox_key, on_change=toggle_case,
+                                    args=(selected_key, uid, checkbox_key))
+                        st.text_input(f'{name}的显示名称', key=name_key, max_chars=120,
+                                      label_visibility='collapsed', persist_state='session')
+    return show_clear
 
 
 def catalog():
-    st.sidebar.header('方案来源')
+    st.sidebar.header('场景与数据')
+    scene_filter = st.sidebar.segmented_control(
+        '场景筛选', list(SCENE_LABELS), format_func=SCENE_LABELS.get, default='全部', key='scene_filter',
+        help='像面（sensor）直接指定传感器场景，物面（object）按物距投影。',
+    ) or '全部'
+    selected_key = SELECTED_KEY if scene_filter == '全部' else f'{SELECTED_KEY}:{scene_filter}'
     if RESULTS_DIR_KEY not in st.session_state:
         st.session_state[RESULTS_DIR_KEY] = str(default_results_root())
-    path_field, browse_button = st.sidebar.columns([3, 1], vertical_alignment='bottom')
-    directory = path_field.text_input('本地结果目录', key=RESULTS_DIR_KEY)
-    browse_button.button('浏览…', on_click=browse_results, width='stretch')
-    if error := st.session_state.pop('results_picker_error', None):
-        st.sidebar.error(error)
-    packs = st.sidebar.file_uploader('导入 UDC Case 数据包', type='zip',
-                                    accept_multiple_files=True, max_upload_size=MAX_PACKAGE_MIB)
-    root = Path(directory.strip().strip('"')).expanduser()
-    root_exists = bool(directory.strip()) and root.is_dir()
-    if directory.strip() and not root_exists:
-        st.sidebar.warning('找不到结果目录。可以继续导入数据包。')
+    directory = st.session_state[RESULTS_DIR_KEY].strip().strip('"')
+    root = Path(directory).expanduser()
+    root_exists = bool(directory) and root.is_dir()
+    folders = discover(root) if root_exists else []
+    import_initially_open = st.session_state.setdefault('import_initially_open', not folders)
+    with st.sidebar.expander('数据导入', expanded=import_initially_open):
+        local_tab, package_tab = st.tabs(['本地结果', 'Case 包'])
+        with local_tab:
+            path_field, browse_button = st.columns([2, 1], gap='small', vertical_alignment='bottom')
+            path_field.text_input('本地结果目录', key=RESULTS_DIR_KEY, help=directory or None)
+            browse_button.button('浏览', on_click=browse_results, width='stretch')
+            if error := st.session_state.pop('results_picker_error', None):
+                st.error(error)
+            if directory and not root_exists:
+                st.warning('找不到结果目录。')
+            elif root_exists and not folders:
+                st.info('此目录没有完整的 UDC V2 结果。')
+        with package_tab:
+            packs = st.file_uploader('上传 UDC Case 包', type='zip',
+                                     accept_multiple_files=True, max_upload_size=MAX_PACKAGE_MIB)
+
     names, paths, modes, imported = {}, {}, {}, {}
-    for folder in discover(root) if root_exists else []:
+    for folder in folders:
         uid = str(folder.resolve())
         parts = folder.relative_to(root).parts or (folder.parent.name, folder.name)
         try:
@@ -152,8 +229,6 @@ def catalog():
         names[uid] = ' · '.join(parts)
         paths[uid] = folder
     local_imports = st.session_state.setdefault('local_result_imports', {})
-    if not paths and root_exists:
-        st.sidebar.info('此目录没有完整的 UDC V2 结果。')
     for uid, (name, package) in local_imports.items():
         if uid not in names:
             names[uid] = name
@@ -167,24 +242,21 @@ def catalog():
         try:
             case = load_upload(data)
         except READ_ERRORS as error:
-            st.sidebar.error(f'{pack.name}：{error}')
+            package_tab.error(f'{pack.name}：{error}')
             continue
         imported[uid] = case
         modes[uid] = case.conditions.get('scene_mode')
         names[uid] = f'{case.name} · 导入 ({uid[5:11]})'
     if not names:
-        st.info('请选择包含仿真输出的本地目录，或导入 Case 数据包。')
+        st.info('请在侧栏「数据导入」中选择结果目录或上传 Case 包。')
         st.stop()
-    scene_filter = st.sidebar.segmented_control('场景模式', ['全部', 'sensor', 'object'],
-                                                 default='全部', key='scene_filter') or '全部'
-    selected_key = SELECTED_KEY if scene_filter == '全部' else f'{SELECTED_KEY}:{scene_filter}'
     names = {uid: name for uid, name in names.items() if scene_filter == '全部' or modes[uid] == scene_filter}
     filtered_paths = {uid: folder for uid, folder in paths.items() if uid in names}
-    if filtered_paths:
-        show_local_import(filtered_paths, names, local_imports, selected_key)
     if not names:
-        st.info(f'当前目录没有可对照的 {scene_filter} 结果。')
-        return []
+        if folders:
+            local_tab.info(f'本地目录没有符合「{SCENE_LABELS[scene_filter]}」筛选的结果。')
+        st.info(f'当前没有可比较的{SCENE_LABELS[scene_filter]}结果。')
+        st.stop()
     if scene_filter == '全部':
         preferred_names = ('case9 · sensor · nk', 'case9 · object · nk')
         if not all(name in names.values() for name in preferred_names):
@@ -195,26 +267,33 @@ def catalog():
     defaults = preferred or list(names)[:2]
     previous = st.session_state.get(selected_key, defaults)
     st.session_state[selected_key] = [uid for uid in previous if uid in names]
-    selected = st.sidebar.multiselect('参与对比的方案', names, format_func=names.get, key=selected_key,
-                                      persist_state='session')
+    with local_tab:
+        if filtered_paths:
+            st.caption('本地结果可直接在主区勾选，也可在此打包。')
+            if scene_filter != '全部':
+                st.caption(f'当前仅列出{SCENE_LABELS[scene_filter]}结果。')
+            show_local_import(filtered_paths, names, local_imports, selected_key)
+        elif folders:
+            st.info(f'本地目录没有符合「{SCENE_LABELS[scene_filter]}」筛选的结果。')
+
+    show_clear = show_case_picker(names, selected_key, defaults)
     loaded = []
-    with st.sidebar.expander('修改方案显示名称'):
-        for uid in selected:
-            display = st.text_input(names[uid], key=f'name:{uid}', value=names[uid], max_chars=120).strip()
-            try:
-                if uid in imported:
-                    case = imported[uid]
-                elif uid in local_imports:
-                    name, package = local_imports[uid]
-                    case = read_imported_local_case(Path(uid), name, package)
-                else:
-                    case = read_local_case(paths[uid], names[uid])
-            except READ_ERRORS as error:
-                st.error(f'{names[uid]}：{error}')
-                continue
-            case.name = display or names[uid]
-            loaded.append(case)
-    return loaded
+    for uid in st.session_state[selected_key]:
+        try:
+            if uid in imported:
+                case = imported[uid]
+            elif uid in local_imports:
+                name, package = local_imports[uid]
+                case = read_imported_local_case(Path(uid), name, package)
+            else:
+                case = read_local_case(paths[uid], names[uid])
+        except READ_ERRORS as error:
+            st.error(f'{names[uid]}：{error}')
+            continue
+        display = st.session_state.get(f'name:{uid}', '').strip()
+        case.name = display or names[uid]
+        loaded.append(case)
+    return loaded, show_clear
 
 
 def show_compatibility(cases):
@@ -247,16 +326,16 @@ def main():
     st.set_page_config(page_title='透射衍射对比工作台', layout='wide')
     st.title('透射衍射对比工作台')
     st.caption('选择本地仿真结果或导入 Case 数据包，先检查各指标的比较条件。')
-    cases = catalog()
+    cases, show_clear = catalog()
     if not cases:
         st.info('请选择至少一个有效方案。')
         return
-    show_clear = st.sidebar.checkbox('在图中显示无遮挡参考', value=True)
     brightness_matched = False
     if any(case.matched_scene is not None for case in cases):
-        brightness_matched = st.sidebar.segmented_control('成像显示', ['同曝光', '亮度匹配'],
-                                                          default='同曝光', key='scene_display',
-                                                          persist_state='session') == '亮度匹配'
+        with st.sidebar.expander('显示设置'):
+            brightness_matched = st.segmented_control('成像显示', ['同曝光', '亮度匹配'],
+                                                     default='同曝光', key='scene_display',
+                                                     persist_state='session') == '亮度匹配'
     optics_only = optical_cases(cases)
     if len(optics_only) < len(cases):
         st.caption('双模式成像按 sensor 在上、object 在下显示。光学图表采用 object 结果。')

@@ -1,7 +1,7 @@
 %% UDC 透射衍射与成像：输入 → 光谱 → 衍射 → 成像 → 导出
 
 %% 1. 选择项目和透射模式
-projectName = "case9";
+projectName = "case12";
 transmissionModes = strings(1,0); % 留空时运行配置中的全部模式。
 % "specifiedTransmittance" 给定功率透过率，"nk" 按薄膜 n、k 与厚度计算。
 assert(isvarname(char(projectName)), ...

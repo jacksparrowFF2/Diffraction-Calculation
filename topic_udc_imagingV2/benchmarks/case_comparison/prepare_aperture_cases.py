@@ -74,8 +74,15 @@ def main():
             mask.save(folder / "Cath.png")
         else:
             mask.save(folder / "BM.png")
-    write_config("case7", {**case4, "reuseProject": "case4"})
-    write_config("case8", {**case4, "reuseProject": "case7", "neutralTransmittance": 0.5})
+    full_cathode = Image.new("L", (size, size), color=0)
+    for case, overrides in (
+        ("case7", {"reuseProject": "case4"}),
+        ("case8", {"reuseProject": "case7", "neutralTransmittance": 0.5}),
+    ):
+        folder = write_config(case, {**case4, **overrides})
+        # Export local mask previews while retaining the shared Case4 simulation inputs.
+        shutil.copyfile(inputs / "case4/BM.png", folder / "BM.png")
+        full_cathode.save(folder / "Cath.png")
     pitch_um = case1["cfg"]["pitch"] * 1e6
     for samples, raster in ((1000, openings), (500, openings[1::2, 1::2])):
         fraction = raster.mean()

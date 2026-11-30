@@ -105,6 +105,8 @@ Case9–12 的配置在顶层设置 `"sceneModes": ["sensor", "object"]`。每�
 
 依次运行 `runUDCProject("case5")`、`runUDCProject("case6")`、`runUDCProject("case7")` 和 `runUDCProject("case8")`。Case7 引用已计算的 Case4，配置和膜层输入相同。Case8 引用 Case7 并乘以理想中性衰减，场振幅乘 √0.5，绝对能量和同曝光线性图像乘 0.5。归一化 PSF、MTF、亮度匹配图像和无遮挡参考沿用基准。
 
+Case7 和 Case8 的输入目录均提供 `BM.png` 和 `Cath.png` 供查看。全黑的 `Cath.png` 表示材料整面覆盖，仿真通过 Case4 配置中的 `coverage="full"` 定义连续阴极。Case8 的中性衰减由 `neutralTransmittance=0.5` 定义。
+
 给[对比绘图脚本](../benchmarks/case_comparison/plot_comparison.py)传入 `--apertures`，生成 `Output/case1_case5_case6_case7_case8_4mm_500pitch/` 下的对比图和包含无遮挡行的汇总 CSV。脚本核对 54 μm 掩膜降采样后的覆盖、连续阴极覆盖和中性衰减比例。
 
 ## 交互式结果对比
