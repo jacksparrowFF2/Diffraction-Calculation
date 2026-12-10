@@ -1,6 +1,8 @@
 # UDC 透射衍射成像 V2
 
-在 MATLAB 中运行 [UDCImagingV2_main.m](../src/UDCImagingV2_main.m)。默认读取 [case01 配置](../Input/case01/config.json)，以同一张透射掩膜和 V1 的 `USAF500.png` 场景运行 `specifiedTransmittance`（给定功率透过率）和 `nk`（按薄膜 n、k 与厚度计算）两种配置。主脚本的 `transmissionModes` 可只选择其中一种。配套运行 [COEReflection_main.m](../../topic_coe_reflection/src/COEReflection_main.m) 可得到同一版图的反射衍射。
+在浏览器中打开 [UDC V2 配置生成器](config_builder.html)，可从 Case9、Case13、Case14 模板开始，也可导入已有的 `config.json`。页面逐项说明字段含义、单位和约束，可检查配置并下载为新的 `config.json`。
+
+在 MATLAB 中运行 [UDCImagingV2_main.m](../src/UDCImagingV2_main.m)。默认读取 [Case14 配置](../Input/case14/config.json)，使用 BM、Cath 掩膜和 V1 的 `USAF500.png` 场景，以 `nk` 模式按薄膜 n、k 与厚度计算像面和物面结果。可修改主脚本的 `projectName` 切换项目，例如 [Case13](../Input/case13/config.json) 或提供 `specifiedTransmittance`（给定功率透过率）与 `nk` 两种模式的 [Case01](../Input/case01/config.json)。`transmissionModes` 留空时运行项目配置中的全部透射模式。配套的 [COEReflection_main.m](../../topic_coe_reflection/src/COEReflection_main.m) 可用于计算反射衍射。
 
 - `Input/<项目>/` 存放透射掩膜和相机参数。配置中的 `layerImageDir` 相对仓库根目录。
 - `src/` 为主脚本和批量接口 `runUDCImagingV2`，`src/private/` 为透射膜堆求解。
