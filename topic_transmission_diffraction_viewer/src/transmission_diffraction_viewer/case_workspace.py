@@ -12,7 +12,7 @@ import h5py
 import numpy as np
 from PIL import Image
 
-from .mask_previews import MASK_LAYERS, MAX_SIDE, MaskPreviews, read_mask_previews
+from .mask_previews import MAX_SIDE, MaskPreviews, read_mask_previews
 from .pupil_preview import MAX_PUPIL_SIDE, PupilPreview, read_pupil_preview
 from .viewer_data import green_mtf, read_csv
 from .viewer_paths import INPUT_DIR, RESULT_ROOTS
@@ -80,6 +80,27 @@ def source_stamp(folder):
     return tuple((info.st_mtime_ns, info.st_size) for info in (path.stat() for path in sources))
 
 
+def saved_project_config(data):
+    saved = data.get('projectConfig')
+    if saved is not None and saved.attrs.get('MATLAB_class') == b'char':
+        return json.loads(saved[()].astype('<u2').tobytes().decode('utf-16-le'))
+    return None
+
+
+def scene_pair_id(folder, mode, project):
+    if set((project or {}).get('sceneModes', ())) == {'sensor', 'object'}:
+        project_folder = folder.parent.parent if mode == 'object' else folder.parent
+        pair = f'{project_folder.resolve().as_posix()}|{folder.name}'
+        return sha256(pair.encode('utf-8')).hexdigest()
+    return None
+
+
+def result_scene_identity(folder):
+    with h5py.File(folder / 'udc_results.mat') as data:
+        mode = 'object' if 'cfg/sceneProjection' in data else 'sensor'
+        return mode, scene_pair_id(folder, mode, saved_project_config(data))
+
+
 def result_scene_mode(folder):
     with h5py.File(folder / 'udc_results.mat') as data:
         return 'object' if 'cfg/sceneProjection' in data else 'sensor'
@@ -112,10 +133,7 @@ def read_result(folder, name):
                 normalized = combined / combined.sum(axis=1, keepdims=True)
                 return fingerprint(wavelengths.ravel(), np.round(normalized, 14))
 
-        saved_config = f.get('projectConfig')
-        project = None
-        if saved_config is not None and saved_config.attrs.get('MATLAB_class') == b'char':
-            project = json.loads(saved_config[()].astype('<u2').tobytes().decode('utf-16-le'))
+        project = saved_project_config(f)
         project_cfg = project['cfg'] if project else {}
         receiver = project_cfg.get('receiverMethod', 'midpoint') if project else None
         all_kernel = f['optics/kernel'][()]
@@ -156,10 +174,8 @@ def read_result(folder, name):
             'exposure': 'V2 fixedExposure / unit gain' if project and fixed_scene is not None else None,
             'mapping': 'V2 / linear clamp 0-1 to sRGB' if project and fixed_scene is not None else None,
         }
-        if set((project or {}).get('sceneModes', ())) == {'sensor', 'object'}:
-            project_folder = folder.parent if scene_projection is None else folder.parent.parent
-            pair = f'{project_folder.resolve().as_posix()}|{folder.name}'
-            conditions['scene_pair'] = sha256(pair.encode('utf-8')).hexdigest()
+        if pair := scene_pair_id(folder, conditions['scene_mode'], project):
+            conditions['scene_pair'] = pair
         if scene_projection is not None and 'frame/sizeMm' in scene_projection:
             conditions['scene_frame_mm'] = scene_projection['frame/sizeMm'][()].ravel().tolist()
         if fixed_scene is not None and clear_scene is not None:
@@ -250,7 +266,8 @@ def write_package(case, target, *, cache_revision=None):
     previews = case.mask_previews
     if previews is not None:
         manifest['mask_preview'] = dict(width_um=previews.width_um, height_um=previews.height_um,
-                                        tiled=previews.tiled, subsampled=previews.subsampled)
+                                        tiled=previews.tiled, subsampled=previews.subsampled,
+                                        all_layers=previews.all_layers)
     pupil = case.pupil_preview
     if pupil is not None:
         manifest['pupil_preview'] = dict(extent_um=pupil.extent_um, wavelength_nm=pupil.wavelength_nm)
@@ -342,18 +359,20 @@ def read_package(data):
             if not all(np.isfinite(v) and v > 0 for v in (width, height)):
                 raise ValueError('数据包的掩膜显示尺寸无效。')
             layers = {}
-            for name in MASK_LAYERS:
-                png = optional(f'masks/{name}.png')
-                if png is None:
+            for member in sorted(names):
+                if not (member.startswith('masks/') and member.endswith('.png')
+                        and member.count('/') == 1 and len(member) > len('masks/.png')):
                     continue
+                png = archive.read(member)
                 if len(png) > MAX_IMAGE or not png.startswith(b'\x89PNG\r\n\x1a\n'):
                     raise ValueError('掩膜预览必须为有效大小的 PNG。')
                 with Image.open(BytesIO(png)) as image:
                     if max(image.size) > MAX_SIDE:
                         raise ValueError('数据包的掩膜预览超出支持的采样尺寸。')
                     image.verify()
-                layers[name] = png
-            previews = MaskPreviews(width, height, bool(mask_meta['tiled']), bool(mask_meta['subsampled']), layers)
+                layers[member[len('masks/'):-len('.png')]] = png
+            previews = MaskPreviews(width, height, bool(mask_meta['tiled']), bool(mask_meta['subsampled']),
+                                    layers, all_layers=mask_meta.get('all_layers') is True)
         return validate(Case(meta['name'], meta['conditions'], axis, green, clear_green,
                              np.asarray(meta['freq'], dtype=float),
                              np.asarray(meta['mtf'], dtype=float), np.asarray(meta['clear_mtf'], dtype=float),

@@ -23,7 +23,7 @@ def mask_payload(previews):
     if previews is None:
         return None
     return dict(widthUm=previews.width_um, heightUm=previews.height_um, tiled=previews.tiled,
-                subsampled=previews.subsampled,
+                subsampled=previews.subsampled, allLayers=previews.all_layers,
                 layers={name: png_url(png) for name, png in previews.layers.items()})
 
 
@@ -59,6 +59,7 @@ def render_page(data):
     rgb_display = {'toneStrength': RGB_TONE_STRENGTH, 'gamma': RGB_LUMINANCE_GAMMA}
     data = json.dumps(dict(data, rgbDisplay=rgb_display), ensure_ascii=False, allow_nan=False, separators=(',', ':'))
     template = (HERE / 'interactive_comparison.html').read_text(encoding='utf-8')
-    script = (HERE / 'interactive_comparison.js').read_text(encoding='utf-8')
+    script = '\n'.join((HERE / name).read_text(encoding='utf-8')
+                       for name in ('xlsx_export.js', 'interactive_comparison.js'))
     html = template.replace('/* UDC_SCRIPT */', script, 1)
     return html.replace('<!-- UDC_DATA -->', data.replace('<', '\\u003c'), 1)

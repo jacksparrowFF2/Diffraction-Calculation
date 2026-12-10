@@ -9,10 +9,16 @@ const plots = byId('plots');
 const caseHeader = byId('case-header');
 const caseTrack = byId('case-track');
 const plotScrollers = [caseHeader, ...plots.querySelectorAll('.plot-window')];
+const plotRegions = new Map();
 const empty = byId('empty');
 const status = byId('status');
 const exportButton = byId('export');
+const exportMetrics = byId('export-metrics');
 const maskMode = byId('mask-mode');
+const maskFirst = byId('mask-first');
+const maskSecond = byId('mask-second');
+const defaultMaskPair = ['BM', 'Cath'];
+let preferredMaskPair = defaultMaskPair;
 const psfMode = byId('psf-mode');
 const psfPalette = byId('psf-palette');
 const tailMode = byId('tail-mode');
@@ -31,8 +37,7 @@ const columnLeft = 70;
 const columnRight = 64;
 const columnGutters = columnLeft + columnRight;
 const legendRowHeight = 22;
-const maskLayers = ['BM', 'Cath'];
-// Palette indices encode coverage: bit 0 = BM, bit 1 = Cath.
+// Palette indices encode coverage of the first and second selected layers.
 const maskColors = [[255, 255, 255], [38, 117, 172], [243, 164, 59], [116, 81, 154]];
 let ready = false;
 let comparisonScrollY = 0;
@@ -101,6 +106,7 @@ function reset() {
   psfPalette.value = 'magma';
   tailMode.value = 'tailFraction';
   maskMode.value = 'layers';
+  preferredMaskPair = defaultMaskPair;
   if (workspace?.standalone) sceneFilter.value = 'all';
   update();
 }
@@ -218,15 +224,20 @@ function drawCaseHeader(cases, width) {
   }));
 }
 
-function drawPlot(id, width, start, end) {
+function copyFigureRegion(canvas, start, end) {
+  canvas.width = figure.width;
+  canvas.height = end - start;
+  canvas.getContext('2d', {alpha: false}).drawImage(figure, 0, start, canvas.width, canvas.height,
+                                                   0, 0, canvas.width, canvas.height);
+}
+
+function drawPlot(id, width, titleTop, end, showTitle = false) {
   const canvas = byId(id);
-  const height = (end - start) * scale;
-  canvas.width = width * scale;
-  canvas.height = height;
+  const exportTop = (titleTop - 18) * scale;
+  const bottom = end * scale;
+  plotRegions.set(id, [exportTop, bottom]);
   canvas.style.width = `${width}px`;
-  // Use the same finished raster for the plots on screen and the PNG export.
-  canvas.getContext('2d', {alpha: false}).drawImage(figure, 0, start * scale, canvas.width, height,
-                                                   0, 0, canvas.width, height);
+  copyFigureRegion(canvas, showTitle ? exportTop : (titleTop + 3) * scale, bottom);
 }
 
 function drawHeatScale(ctx, x, y, side) {
@@ -241,11 +252,32 @@ function drawHeatScale(ctx, x, y, side) {
   label(ctx, 'dB', x + 4, y - 7, {size: 10, color: muted});
 }
 
-function composeMaskOverlay({BM, Cath}) {
-  const source = BM ?? Cath;
+function maskSettings(cases) {
+  const names = new Set(cases.flatMap(record => Object.keys(record.maskImages)));
+  const layers = defaultMaskPair.filter(name => names.delete(name)).concat([...names].sort());
+  const canOverlay = layers.length >= 2;
+  byId('mask-mode-control').hidden = !canOverlay;
+  const overlay = canOverlay && maskMode.value === 'overlay';
+  byId('mask-first-control').hidden = byId('mask-second-control').hidden = !overlay || layers.length === 2;
+  if (!overlay) return {layers, overlayLayers: null};
+
+  const first = layers.includes(preferredMaskPair[0]) ? preferredMaskPair[0] : layers[0];
+  const others = layers.filter(layer => layer !== first);
+  const second = others.includes(preferredMaskPair[1]) ? preferredMaskPair[1] : others[0];
+  const setOptions = (select, selected, exclude) => {
+    select.replaceChildren(...layers.filter(layer => layer !== exclude).map(layer => new Option(layer, layer)));
+    select.value = selected;
+  };
+  setOptions(maskFirst, first, second);
+  setOptions(maskSecond, second, first);
+  return {layers, overlayLayers: [first, second]};
+}
+
+function composeMaskOverlay(first, second) {
+  const source = first ?? second;
   if (!source) return {image: null};
   const {naturalWidth: width, naturalHeight: height} = source;
-  if (BM && Cath && (Cath.naturalWidth !== width || Cath.naturalHeight !== height)) {
+  if (first && second && (second.naturalWidth !== width || second.naturalHeight !== height)) {
     return {image: null, message: '掩膜网格尺寸不同'};
   }
 
@@ -259,12 +291,13 @@ function composeMaskOverlay({BM, Cath}) {
     ctx.drawImage(image, 0, 0);
     return ctx.getImageData(0, 0, width, height).data;
   };
-  const bm = readCoverage(BM);
-  const cath = readCoverage(Cath);
+  const firstCoverage = readCoverage(first);
+  const secondCoverage = readCoverage(second);
   const pixels = ctx.createImageData(width, height);
   for (let i = 0; i < pixels.data.length; i += 4) {
     // Coverage previews store dark material and white openings on the same grid.
-    const index = (bm && bm[i] < 128 ? 1 : 0) + (cath && cath[i] < 128 ? 2 : 0);
+    const index = (firstCoverage && firstCoverage[i] < 128 ? 1 : 0) +
+      (secondCoverage && secondCoverage[i] < 128 ? 2 : 0);
     const [r, g, b] = maskColors[index];
     pixels.data[i] = r;
     pixels.data[i + 1] = g;
@@ -275,8 +308,9 @@ function composeMaskOverlay({BM, Cath}) {
   return {image: canvas};
 }
 
-function drawMaskLegend(ctx, y) {
-  const names = ['共同开口', '仅 BM', '仅 Cath', 'BM + Cath'];
+function drawMaskLegend(ctx, y, width, [first, second]) {
+  const names = ['共同开口', `仅 ${first}`, `仅 ${second}`, `${first} + ${second}`];
+  const max = (width - 56) / names.length - 35;
   let x = 28;
   names.forEach((name, i) => {
     ctx.fillStyle = `rgb(${maskColors[i].join(',')})`;
@@ -284,34 +318,55 @@ function drawMaskLegend(ctx, y) {
     ctx.strokeStyle = gridColor;
     ctx.lineWidth = 1;
     ctx.strokeRect(x, y - 11, 12, 12);
-    label(ctx, name, x + 18, y, {color: muted});
-    x += ctx.measureText(name).width + 35;
+    label(ctx, name, x + 18, y, {color: muted, max});
+    x += Math.min(ctx.measureText(name).width, max) + 35;
   });
 }
 
-function drawMasks(ctx, cases, width, top, side, overlay) {
+function drawMasks(ctx, cases, width, top, side, layers, overlayLayers) {
+  if (!layers.length) {
+    const known = cases.every(record => isReference(record) || record.maskPreview?.allLayers);
+    sectionTitle(ctx, '膜层掩膜', known ? '所选方案均未设置膜层掩膜' : '所选方案暂无膜层掩膜预览', top);
+    return;
+  }
   const cell = (width - columnGutters) / cases.length;
-  const rows = overlay ? ['叠加'] : maskLayers;
+  const rows = overlayLayers ? ['叠加'] : layers;
   const rowY = index => top + 50 + index * (side + 12);
-  if (overlay) {
-    label(ctx, 'BM / Cath 掩膜叠加', 28, top, {size: 17, weight: 680});
-    drawMaskLegend(ctx, top + 18);
+  if (overlayLayers) {
+    label(ctx, '膜层掩膜叠加', 28, top, {size: 17, weight: 680});
+    drawMaskLegend(ctx, top + 18, width, overlayLayers);
   } else {
-    sectionTitle(ctx, 'BM / Cath 掩膜', '物面覆盖 · 深色表示材料覆盖，白色表示开口', top);
+    sectionTitle(ctx, '膜层掩膜', '物面覆盖 · 深色表示材料覆盖，白色表示开口', top);
   }
   for (const [index, layer] of rows.entries()) {
-    label(ctx, layer, 28, rowY(index) + side / 2 + 4, {weight: 660});
+    label(ctx, layer, 14, rowY(index) + side / 2 + 4, {weight: 660, max: 53});
   }
   ctx.imageSmoothingEnabled = false;
   cases.forEach((record, i) => {
     const center = columnLeft + cell * (i + .5);
     const preview = record.maskPreview;
     label(ctx, nameOf(record), center, top + 40, {align: 'center', weight: 660, max: cell - 10});
-    if (overlay) record.maskOverlay ??= composeMaskOverlay(record.maskImages);
+    const hasLayerInfo = layer => preview && (preview.allLayers || layer === 'BM' || layer === 'Cath');
+    const missingMessage = (layer, known = hasLayerInfo(layer)) => {
+      if (isReference(record)) return '无遮挡';
+      if (!preview) return '缺少掩膜数据';
+      if (!known) return '数据包缺少此层信息';
+      return `未设置 ${layer}`;
+    };
+    const missing = overlayLayers?.filter(layer => !Object.hasOwn(record.maskImages, layer)) ?? [];
+    let overlay;
+    if (overlayLayers && preview && missing.every(hasLayerInfo)) {
+      const key = JSON.stringify(overlayLayers);
+      if (record.maskOverlay?.key !== key) {
+        const [a, b] = overlayLayers.map(layer => record.maskImages[layer]);
+        record.maskOverlay = {key, ...composeMaskOverlay(a, b)};
+      }
+      overlay = record.maskOverlay;
+    }
     let drawn = false;
     for (const [index, layer] of rows.entries()) {
       const middle = rowY(index) + side / 2;
-      const image = overlay ? record.maskOverlay.image : record.maskImages[layer];
+      const image = overlayLayers ? overlay?.image : record.maskImages[layer];
       if (image) {
         drawn = true;
         const fit = side / Math.max(preview.widthUm, preview.heightUm);
@@ -324,9 +379,9 @@ function drawMasks(ctx, cases, width, top, side, overlay) {
       } else {
         ctx.fillStyle = '#f2f6f8';
         ctx.fillRect(center - side / 2, rowY(index), side, side);
-        const absent = overlay ? '未设置 BM / Cath' : `未设置 ${layer}`;
-        const message = (overlay && record.maskOverlay.message) ||
-          (preview || isReference(record) ? absent : '缺少掩膜数据');
+        const message = overlay?.message || (overlayLayers
+          ? missingMessage(missing.join(' / '), missing.every(hasLayerInfo))
+          : missingMessage(layer));
         label(ctx, message, center, middle + 4, {size: 11, color: muted, align: 'center', max: side - 8});
       }
     }
@@ -337,8 +392,7 @@ function drawMasks(ctx, cases, width, top, side, overlay) {
       const caption = `${scope}${preview.subsampled ? '（抽样）' : ''} · ${extent}`;
       const style = {size: 10, color: muted, align: 'center', max: cell - 8};
       label(ctx, caption, center, captionY, style);
-      const missingLayer = overlay && maskLayers.find(layer => !record.maskImages[layer]);
-      if (missingLayer) label(ctx, `未设置 ${missingLayer}`, center, captionY + 15, style);
+      if (missing.length) label(ctx, missingMessage(missing[0]), center, captionY + 15, style);
     }
   });
 }
@@ -556,9 +610,9 @@ function drawFigure(cases, sceneColumns) {
   const width = Math.max(900, 138 * cases.length + 152, plots.clientWidth);
   const cellWidth = Math.floor((width - columnGutters) / cases.length);
   const side = Math.min(202, cellWidth - 28);
-  const overlay = maskMode.value === 'overlay';
-  const maskSide = overlay ? side : Math.min(152, side);
-  const maskHeight = overlay ? maskSide + 110 : 2 * maskSide + 108;
+  const {layers, overlayLayers} = maskSettings(cases);
+  const maskSide = overlayLayers ? side : Math.min(152, side);
+  const maskHeight = overlayLayers ? maskSide + 110 : layers.length * (maskSide + 12) + (layers.length ? 84 : 54);
   const pupilSide = Math.min(202, cellWidth - 40);
   const pupilHeight = pupilSide + 105;
   const mid = width / 2;
@@ -582,7 +636,7 @@ function drawFigure(cases, sceneColumns) {
     : '4 mm 入瞳 · 500 点/Pitch · D65 · USAF500';
   label(ctx, subtitle, 28, 58, {color: muted});
   drawLegend(ctx, cases, 28, 91, width - 56);
-  drawMasks(ctx, cases, width, maskTop, maskSide, overlay);
+  drawMasks(ctx, cases, width, maskTop, maskSide, layers, overlayLayers);
   const pupilTop = maskTop + maskHeight;
   drawPupils(ctx, cases, width, pupilTop, pupilSide);
   let top = pupilTop + pupilHeight;
@@ -653,20 +707,33 @@ function drawFigure(cases, sceneColumns) {
   sectionTitle(ctx, sceneTitle, sceneCaption, top);
   drawScenes(ctx, sceneColumns, width, top, side, stackedScenes);
 
-  byId('mask-title').textContent = overlay ? 'BM / Cath 掩膜叠加' : 'BM / Cath 掩膜';
+  byId('mask-title').textContent = overlayLayers ? '膜层掩膜叠加' : '膜层掩膜';
+  byId('mask-plot').setAttribute('aria-label', overlayLayers
+    ? `各方案的 ${overlayLayers.join('、')} 掩膜叠加` : `各方案的膜层掩膜${layers.length ? '：' + layers.join('、') : ''}`);
   byId('psf-title').textContent = psfTitle;
   byId('scene-title').textContent = sceneTitle;
   byId('scene-plot').setAttribute('aria-label', stackedScenes ? `${sceneTitle}，sensor 在上、object 在下` : sceneTitle);
   const left = caseHeader.scrollLeft;
   drawCaseHeader(cases, width);
   // HTML titles replace the first canvas title in sections with a header bar.
-  drawPlot('mask-plot', width, maskTop + 3, pupilTop - 18);
-  drawPlot('pupil-plot', width, pupilTop + 3, psfTop - 18);
-  drawPlot('psf-plot', width, psfTop + 3, responseTop - 18);
-  drawPlot('response-plot', width, responseTop - 18, tailTop - 18);
-  drawPlot('tail-plot', width, tailTop + 3, top - 18);
-  drawPlot('scene-plot', width, top + 3, height);
+  drawPlot('mask-plot', width, maskTop, pupilTop - 18);
+  drawPlot('pupil-plot', width, pupilTop, psfTop - 18);
+  drawPlot('psf-plot', width, psfTop, responseTop - 18);
+  drawPlot('response-plot', width, responseTop, tailTop - 18, true);
+  drawPlot('tail-plot', width, tailTop, top - 18);
+  drawPlot('scene-plot', width, top, height);
   syncScroll(Math.min(left, width - caseHeader.clientWidth));
+}
+
+const metricTailIndex = () => workspace ? radii.indexOf(Number(tailRadius.value)) : 1;
+const captureBasis = () => fluxMode.value === 'captured' ? '入射能量' : '各自无遮挡捕获量';
+
+function metricValues(record, tailIndex) {
+  return {
+    name: nameOf(record), captured: record[fluxMode.value], total: record.total,
+    center: record.center, bandMin: record.bandMin, mtf300: record.mtf300,
+    tail: [record.tailFraction[tailIndex], record.tailAbsolute[tailIndex]], mean: record.mean[1],
+  };
 }
 
 function update() {
@@ -682,19 +749,17 @@ function update() {
   plots.hidden = caseHeader.hidden = !cases.length;
   empty.hidden = cases.length > 0;
   empty.textContent = '请勾选至少一个方案或无遮挡参考。';
-  exportButton.disabled = !cases.length;
-  const tailIndex = workspace ? radii.indexOf(Number(tailRadius.value)) : 1;
+  exportButton.disabled = exportMetrics.disabled = !cases.length;
+  const tailIndex = metricTailIndex();
   if (workspace) {
     byId('tail-heading').textContent = tailIndex >= 0 ? `${radii[tailIndex]} μm 外拖尾` : '外拖尾';
-    const basis = fluxMode.value === 'captured' ? '入射能量' : '各自无遮挡捕获量';
-    byId('metrics-note').textContent = `RGB 捕获量以${basis}为分母。MTF 和拖尾取 G 通道。`;
+    byId('metrics-note').textContent = `RGB 捕获量以${captureBasis()}为分母。MTF 和拖尾取 G 通道。`;
   }
   const rows = cases.map(record => {
     const row = document.createElement('tr');
-    const values = [nameOf(record), record[fluxMode.value].map(percent).join(' / '),
-      record.total.map(percent).join(' / '), percent(record.center), number(record.bandMin, 5),
-      number(record.mtf300, 4), [record.tailFraction[tailIndex], record.tailAbsolute[tailIndex]].map(percent).join(' / '),
-      percent(record.mean[1])];
+    const {name, captured, total, center, bandMin, mtf300, tail, mean} = metricValues(record, tailIndex);
+    const values = [name, captured.map(percent).join(' / '), total.map(percent).join(' / '),
+      percent(center), number(bandMin, 5), number(mtf300, 4), tail.map(percent).join(' / '), percent(mean)];
     values.forEach((value, i) => {
       const cell = document.createElement(i ? 'td' : 'th');
       if (!i) cell.scope = 'row';
@@ -722,25 +787,74 @@ function showView(showGuide) {
   window.scrollTo(0, showGuide ? 0 : comparisonScrollY);
 }
 
-exportButton.addEventListener('click', () => {
+function downloadFile(blob, filename) {
+  const link = document.createElement('a');
+  const url = URL.createObjectURL(blob);
+  link.href = url;
+  link.download = filename;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+
+exportMetrics.addEventListener('click', () => {
+  const index = metricTailIndex();
+  const tailLabel = index >= 0 ? `G 通道 ${radii[index]} μm 外拖尾` : 'G 通道外拖尾（无共同有效半径）';
+  const channels = ['R', 'G', 'B'];
+  const headers = [
+    '方案', ...channels.map(ch => `${ch} 捕获量（相对${captureBasis()}）`),
+    ...channels.map(ch => `${ch} 总透过率`), '归一化 PSF 中心像元占比',
+    'G 通道最低 MTF（10–100 cycles/mm）', 'G 通道 MTF @ 300 cycles/mm',
+    `${tailLabel}（占窗口能量）`, `${tailLabel}（占入射能量）`,
+    '同曝光 G 均值（相对各自无遮挡）',
+  ];
+  const rows = selected().map(record => {
+    const {name, captured, total, center, bandMin, mtf300, tail, mean} = metricValues(record, index);
+    return [name, ...captured, ...total, center, bandMin, mtf300, ...tail, mean];
+  });
+  if (!rows.length) return;
+  const file = metricsWorkbook(headers, rows, new Set([1, 2, 3, 4, 5, 6, 7, 10, 11, 12]));
+  downloadFile(file, 'UDC-metrics.xlsx');
+});
+
+function downloadPng(canvas, suffix) {
   const ids = selected().map(record => record.id).join('-');
-  const suffix = psfPalette.value === 'magma' ? '' : `-${psfPalette.value}`;
-  const maskSuffix = maskMode.value === 'overlay' ? '-mask-overlay' : '';
-  const filename = `UDC-${ids}-psf-${psfMode.value}${suffix}${maskSuffix}.png`;
-  figure.toBlob(blob => {
+  const filename = `UDC-${ids}-${suffix}.png`;
+  canvas.toBlob(blob => {
     if (!blob) {
       status.textContent = '无法导出 PNG，请重试。';
       return;
     }
-    const link = document.createElement('a');
-    link.href = URL.createObjectURL(blob);
-    link.download = filename;
-    document.body.append(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+    downloadFile(blob, filename);
   }, 'image/png');
+}
+
+const psfExportName = () => `psf-${psfMode.value}${psfPalette.value === 'magma' ? '' : `-${psfPalette.value}`}`;
+const maskOverlayActive = () => maskMode.value === 'overlay' && !byId('mask-mode-control').hidden;
+
+exportButton.addEventListener('click', () => {
+  downloadPng(figure, psfExportName() + (maskOverlayActive() ? '-mask-overlay' : ''));
 });
+
+for (const button of plots.querySelectorAll('[data-export]')) {
+  button.addEventListener('click', () => {
+    const panel = button.dataset.export;
+    const region = plotRegions.get(`${panel}-plot`);
+    if (!region) return;
+    const canvas = document.createElement('canvas');
+    copyFigureRegion(canvas, ...region);
+    const names = {
+      mask: maskOverlayActive() ? 'mask-overlay' : 'mask-layers',
+      pupil: 'object-pupil',
+      psf: psfExportName(),
+      response: `mtf-rgb-flux-${fluxMode.value === 'captured' ? 'incident' : 'relative'}`,
+      tail: `psf-tail-${tailMode.value === 'tailAbsolute' ? 'incident' : 'window'}`,
+      scene: workspace?.brightnessMatched ? 'scene-brightness-matched' : 'scene-same-exposure',
+    };
+    downloadPng(canvas, `panel-${names[panel]}`);
+  });
+}
 
 if (workspace) {
   byId('flux-controls').hidden = false;
@@ -797,21 +911,24 @@ for (const control of [maskMode, psfMode, psfPalette, tailMode, fluxMode, tailRa
 for (const scroller of plotScrollers) {
   scroller.addEventListener('scroll', () => syncScroll(scroller.scrollLeft));
 }
+for (const control of [maskFirst, maskSecond]) {
+  control.addEventListener('change', () => {
+    preferredMaskPair = [maskFirst.value, maskSecond.value];
+    update();
+  });
+}
 window.addEventListener('resize', update);
 Promise.all(records.map(async record => {
   const [normalized, absolute, scene, rgbPsf, masks, pupil] = await Promise.all([
     loadPsfRaster(record.psf), loadPsfRaster(record.absolutePsf), loadImage(record.scene),
     record.rgbPsf ? loadImage(record.rgbPsf) : null,
-    Promise.all(maskLayers.map(layer => {
-      const url = record.maskPreview?.layers[layer];
-      return url ? loadImage(url) : null;
-    })),
+    Promise.all(Object.entries(record.maskPreview?.layers ?? {}).map(async ([layer, url]) => [layer, await loadImage(url)])),
     record.pupilPreview ? loadImage(record.pupilPreview.png) : null,
   ]);
   record.psfRasters = {normalized, absolute};
   record.sceneImage = scene;
   record.rgbPsfImage = rgbPsf;
-  record.maskImages = Object.fromEntries(maskLayers.map((layer, i) => [layer, masks[i]]));
+  record.maskImages = Object.assign(Object.create(null), Object.fromEntries(masks));
   record.pupilImage = pupil;
 })).then(() => {
   ready = true;

@@ -13,7 +13,7 @@ from .viewer_paths import OUTPUT_DIR
 
 
 CACHE_DIR = OUTPUT_DIR / 'case_packages'
-CACHE_VERSION = 3
+CACHE_VERSION = 4
 PRE_PUPIL_CACHE_VERSION = 1
 
 
@@ -57,7 +57,8 @@ def upgrade_local_package(folder, name, package):
     stamp = source_stamp(folder)
     expected_package, revision = package_identity(folder, stamp, package.parent)
     previous_stamp = stamp[:len(RESULT_FILES)]
-    previous_revisions = (revision_for(previous_stamp, PRE_PUPIL_CACHE_VERSION), revision_for(stamp, 2))
+    previous_revisions = (revision_for(previous_stamp, PRE_PUPIL_CACHE_VERSION),
+                          revision_for(stamp, 2), revision_for(stamp, 3))
     if package != expected_package or cached_revision(package) not in previous_revisions:
         return False
     store_local_package(folder, name, package, stamp, revision)

@@ -90,6 +90,7 @@
     .panel-heading h3 { margin: 0; font-size: 17px; font-weight: 680; }
     .panel-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; }
     .panel-controls label { display: inline-flex; gap: 6px; align-items: center; color: var(--muted); }
+    .panel-export { padding: 4px 8px; font-size: 13px; }
     .plot-window { overflow-x: auto; scrollbar-width: none; }
     .plot-window canvas { display: block; height: auto; }
     .empty { min-height: 180px; padding: 35px 18px; text-align: center; color: var(--muted); }
@@ -173,15 +174,21 @@
         <div id="plots" hidden>
           <div class="plot-panel">
             <div class="panel-heading">
-              <h3 id="mask-title">BM / Cath 掩膜</h3>
+              <h3 id="mask-title">膜层掩膜</h3>
               <div class="panel-controls">
-                <label>掩膜显示 <select id="mask-mode"><option value="layers">分层显示</option><option value="overlay">BM + Cath 叠加</option></select></label>
+                <label id="mask-mode-control">掩膜显示 <select id="mask-mode"><option value="layers">分层显示</option><option value="overlay">两层叠加</option></select></label>
+                <label id="mask-first-control" hidden>蓝色层 <select id="mask-first"></select></label>
+                <label id="mask-second-control" hidden>橙色层 <select id="mask-second"></select></label>
+                <button type="button" class="panel-export" data-export="mask" aria-label="下载膜层掩膜 PNG">下载 PNG</button>
               </div>
             </div>
-            <div class="plot-window"><canvas id="mask-plot" role="img" aria-label="各方案的 BM 和 Cath 掩膜"></canvas></div>
+            <div class="plot-window"><canvas id="mask-plot" role="img" aria-label="各方案的膜层掩膜"></canvas></div>
           </div>
           <div class="plot-panel">
-            <div class="panel-heading"><h3>物面 · 有效振幅入瞳</h3></div>
+            <div class="panel-heading">
+              <h3>物面 · 有效振幅入瞳</h3>
+              <button type="button" class="panel-export" data-export="pupil" aria-label="下载物面有效振幅入瞳 PNG">下载 PNG</button>
+            </div>
             <div class="plot-window"><canvas id="pupil-plot" role="img" aria-label="各方案的物面有效振幅入瞳及共同灰度振幅色标"></canvas></div>
           </div>
           <div class="plot-panel">
@@ -194,15 +201,17 @@
                   <option value="viridis">Viridis · 蓝绿黄</option>
                   <option value="gray">灰度 · 黑白</option>
                 </select></label>
+                <button type="button" class="panel-export" data-export="psf" aria-label="下载 PSF 对比 PNG">下载 PNG</button>
               </div>
             </div>
             <div class="plot-window"><canvas id="psf-plot" role="img" aria-label="各方案的 G 通道和 RGB 衍射 PSF"></canvas></div>
           </div>
           <div class="plot-panel">
-            <div class="panel-heading" id="flux-controls" hidden>
+            <div class="panel-heading">
               <h3>MTF 与通量</h3>
               <div class="panel-controls">
-                <label>捕获量分母 <select id="flux-mode"><option value="relative">各自无遮挡</option><option value="captured">入射能量</option></select></label>
+                <label id="flux-controls" hidden>捕获量分母 <select id="flux-mode"><option value="relative">各自无遮挡</option><option value="captured">入射能量</option></select></label>
+                <button type="button" class="panel-export" data-export="response" aria-label="下载 MTF 与通量 PNG">下载 PNG</button>
               </div>
             </div>
             <div class="plot-window"><canvas id="response-plot" role="img" aria-label="G 通道 MTF 及方案图例，RGB 窗口捕获量"></canvas></div>
@@ -212,12 +221,16 @@
               <h3>G 通道 PSF 拖尾</h3>
               <div class="panel-controls">
                 <label>拖尾纵轴 <select id="tail-mode"><option value="tailFraction">占窗口能量</option><option value="tailAbsolute">占入射能量</option></select></label>
+                <button type="button" class="panel-export" data-export="tail" aria-label="下载 PSF 拖尾 PNG">下载 PNG</button>
               </div>
             </div>
             <div class="plot-window"><canvas id="tail-plot" role="img" aria-label="G 通道 PSF 拖尾及方案图例"></canvas></div>
           </div>
           <div class="plot-panel">
-            <div class="panel-heading"><h3 id="scene-title">USAF500 · 同曝光成像</h3></div>
+            <div class="panel-heading">
+              <h3 id="scene-title">USAF500 · 同曝光成像</h3>
+              <button type="button" class="panel-export" data-export="scene" aria-label="下载成像对比 PNG">下载 PNG</button>
+            </div>
             <div class="plot-window"><canvas id="scene-plot" role="img" aria-label="各方案的同曝光成像"></canvas></div>
           </div>
         </div>
@@ -232,6 +245,7 @@
             <label for="tail-radius" id="radius-label" hidden>拖尾指标半径</label>
             <select id="tail-radius" hidden></select>
           </div>
+          <button type="button" id="export-metrics" disabled>下载 Excel</button>
         </div>
         <div class="scroller">
           <table>

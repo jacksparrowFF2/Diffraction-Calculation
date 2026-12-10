@@ -8,7 +8,6 @@ import numpy as np
 from PIL import Image
 
 
-MASK_LAYERS = ('BM', 'Cath')
 MAX_SIDE = 750
 
 
@@ -19,6 +18,7 @@ class MaskPreviews:
     tiled: bool
     subsampled: bool
     layers: dict[str, bytes]
+    all_layers: bool = False
 
 
 def read_mask_previews(result):
@@ -28,10 +28,12 @@ def read_mask_previews(result):
     masks = geometry.get('layerMasks')
     if not isinstance(masks, h5py.Group) or 'gridStep' not in geometry:
         return None
-    datasets = {name: masks[name] for name in MASK_LAYERS if name in masks}
+    datasets = {name: dataset for name, dataset in masks.items()
+                if isinstance(dataset, h5py.Dataset) and dataset.ndim == 2}
     grid = next(iter(datasets.values()), geometry.get('unionMask'))
     step = float(geometry['gridStep'][()].item()) * 1e6
-    if grid is None or grid.ndim != 2 or not np.isfinite(step) or step <= 0:
+    if (not isinstance(grid, h5py.Dataset) or grid.ndim != 2
+            or min(grid.shape) == 0 or not np.isfinite(step) or step <= 0):
         return None
 
     # The solver requires all layer images to start on the same cell. A full
@@ -54,4 +56,5 @@ def read_mask_previews(result):
         png = BytesIO()
         Image.fromarray(pixels).save(png, format='PNG')
         pngs[name] = png.getvalue()
-    return MaskPreviews(nx * step, ny * step, tiled, stride > 1, pngs)
+    return MaskPreviews(nx * step, ny * step, tiled, stride > 1, pngs,
+                        all_layers=len(datasets) == len(masks))

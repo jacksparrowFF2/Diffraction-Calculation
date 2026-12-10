@@ -1,8 +1,10 @@
 """Local workspace for comparing current and future UDC simulations."""
 
-from collections import Counter
+from collections import Counter, defaultdict
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
+import re
 from subprocess import CalledProcessError
 from zipfile import BadZipFile
 from zlib import error as DecompressionError
@@ -11,7 +13,7 @@ import streamlit as st
 
 from transmission_diffraction_viewer.case_compatibility import RULES, evaluate
 from transmission_diffraction_viewer.case_workspace import (
-    MAX_PACKAGE_MIB, default_results_root, discover, read_package, read_result, result_scene_mode, source_stamp,
+    MAX_PACKAGE_MIB, default_results_root, discover, read_package, read_result, result_scene_identity, source_stamp,
 )
 from transmission_diffraction_viewer.folder_picker import pick_folder
 from transmission_diffraction_viewer.local_packages import (
@@ -22,8 +24,8 @@ from transmission_diffraction_viewer.workspace_figure import optical_cases, work
 
 READ_ERRORS = (OSError, ValueError, KeyError, TypeError, IndexError, AssertionError, BadZipFile, DecompressionError)
 RESULTS_DIR_KEY = 'results_directory'
-SELECTED_KEY = 'selected_cases'
-SCENE_LABELS = {'全部': '全部', 'sensor': '像面', 'object': '物面'}
+SELECTED_KEY = 'selected_case_groups'
+SCENE_LABELS = {'sensor': '像面', 'object': '物面', 'both': '双场景'}
 CASE_SEARCH_KEY = 'comparison_case_search'
 SHOW_CLEAR_KEY = 'comparison_show_clear'
 
@@ -34,8 +36,8 @@ def load_local(path, stamp, name, cache_version):
 
 
 @st.cache_data(max_entries=64, show_spinner=False)
-def load_scene_mode(path, stamp):
-    return result_scene_mode(path)
+def load_scene_identity(path, stamp):
+    return result_scene_identity(path)
 
 
 @st.cache_data(max_entries=8, show_spinner=False)
@@ -65,7 +67,8 @@ def read_local_case(folder, name):
 
 def read_imported_local_case(folder, name, package):
     case = read_cached_case(package)
-    if case.pupil_preview is None or 'scene_pair' not in case.conditions:
+    if (case.pupil_preview is None or 'scene_pair' not in case.conditions
+            or case.mask_previews is None or not case.mask_previews.all_layers):
         try:
             if upgrade_local_package(folder, name, package):
                 return read_cached_case(package)
@@ -84,12 +87,12 @@ def browse_results():
         st.session_state[RESULTS_DIR_KEY] = folder
 
 
-def show_local_import(paths, names, local_imports, selected_key):
+def show_local_import(paths, names, local_imports, group_for):
     messages = {'created': '已打包并加入对比', 'updated': '已更新数据包和对比结果',
                 'reused': '已复用已有数据包并加入对比'}
     pending = st.multiselect('要打包的本地结果', list(paths), format_func=names.get, placeholder='选择结果…')
     if st.button('打包并加入对比', disabled=not pending, type='primary', width='stretch'):
-        selected = list(st.session_state.get(selected_key, ()))
+        selected = list(st.session_state[SELECTED_KEY])
         with st.spinner('正在检查本地结果…'):
             for uid in pending:
                 name = names[uid]
@@ -105,14 +108,15 @@ def show_local_import(paths, names, local_imports, selected_key):
                 except READ_ERRORS as error:
                     st.error(f'{name} · 导入失败 · {error}')
                     continue
-                if state == 'reused' and uid in selected and uid in local_imports:
+                group = group_for[uid]
+                if state == 'reused' and group in selected and uid in local_imports:
                     st.info(f'{name} · 结果无更新，已在对比中')
                     continue
                 local_imports[uid] = (name, package)
-                if uid not in selected:
-                    selected.append(uid)
+                if group not in selected:
+                    selected.append(group)
                 st.success(f'{name} · {messages[state]}')
-        st.session_state[selected_key] = selected
+        st.session_state[SELECTED_KEY] = selected
     for uid in pending:
         if uid in local_imports:
             name, package = local_imports[uid]
@@ -122,73 +126,100 @@ def show_local_import(paths, names, local_imports, selected_key):
                                    mime='application/zip', on_click='ignore', key=f'local-download:{uid}')
 
 
-def set_case_selection(selected_key, selection):
-    st.session_state[selected_key] = list(selection)
+def group_results(names, identities):
+    candidates = defaultdict(list)
+    for uid, (mode, pair) in identities.items():
+        if pair and mode in SCENE_LABELS:
+            source = 'upload' if uid.startswith('pack:') else 'local'
+            candidates[(source, pair)].append(uid)
+
+    groups = {}
+    group_for = {}
+    for (source, pair), members in candidates.items():
+        modes = {identities[uid][0]: uid for uid in members}
+        if len(modes) != len(members):
+            continue  # Multiple versions of the same scene remain independently selectable.
+        key = f'{source}:{pair}'
+        first = modes.get('sensor') or modes['object']
+        label = names[first].replace(f' · {identities[first][0]} · ', ' · ', 1)
+        groups[key] = (label, modes)
+        group_for.update(dict.fromkeys(members, key))
+    for uid, name in names.items():
+        if uid not in group_for:
+            mode = identities[uid][0]
+            label = name.replace(f' · {mode} · ', ' · ', 1) if mode else name
+            groups[uid] = (label, {mode: uid})
+            group_for[uid] = uid
+    groups = dict(sorted(groups.items(), key=lambda item: [
+        int(part) if i % 2 else part
+        for i, part in enumerate(re.split(r'(\d+)', item[1][0].casefold()))
+    ]))
+    return groups, group_for
 
 
-def toggle_case(selected_key, uid, checkbox_key):
-    selected = st.session_state[selected_key]
+def set_case_selection(selection):
+    st.session_state[SELECTED_KEY] = list(selection)
+
+
+def toggle_case(uid, checkbox_key):
+    selected = st.session_state[SELECTED_KEY]
     if st.session_state[checkbox_key]:
         if uid not in selected:
-            set_case_selection(selected_key, [*selected, uid])
+            set_case_selection([*selected, uid])
     else:
-        st.session_state[selected_key] = [item for item in selected if item != uid]
+        set_case_selection(item for item in selected if item != uid)
 
 
-def reset_case_picker(selected_key, defaults, names):
-    set_case_selection(selected_key, defaults)
-    st.session_state[CASE_SEARCH_KEY] = ''
-    st.session_state[SHOW_CLEAR_KEY] = True
-    for uid, name in names.items():
-        st.session_state[f'name:{uid}'] = name
+def display_name(uid, label):
+    return st.session_state.get(f'group-name:{uid}', '').strip() or label
 
 
-def show_case_picker(names, selected_key, defaults):
-    selected = st.session_state[selected_key]
-    selected_set = set(selected)
-    with st.expander('方案与显示名称', expanded=True):
-        search = st.text_input('搜索方案或显示名称', key=CASE_SEARCH_KEY, live='500ms', icon=':material/search:',
+def show_case_picker(groups, defaults):
+    selected = st.session_state[SELECTED_KEY]
+    with st.container(horizontal=True, vertical_alignment='center', gap='small'):
+        scene = st.segmented_control('成像场景', list(SCENE_LABELS), format_func=SCENE_LABELS.get,
+                                     default='both', key='comparison_scene') or 'both'
+        st.session_state.setdefault(SHOW_CLEAR_KEY, True)
+        show_clear = st.checkbox('显示无遮挡参考', key=SHOW_CLEAR_KEY, persist_state='session')
+    summary = '、'.join(display_name(uid, groups[uid][0]) for uid in selected[:8])
+    if len(selected) > 8:
+        summary += '…'
+    st.caption(f'已选 {len(selected)} 个方案' + (f' · {summary}' if summary else ''))
+    with st.expander('选择方案'):
+        search = st.text_input('搜索方案', key=CASE_SEARCH_KEY, live='500ms',
                                placeholder='搜索方案或显示名称', label_visibility='collapsed')
         query = search.strip().casefold()
-        ordered = dict.fromkeys([*defaults, *names])
-        visible = [uid for uid in ordered if query in names[uid].casefold()
-                   or query in st.session_state.get(f'name:{uid}', '').casefold()]
-        with st.container(horizontal=True, vertical_alignment='center', gap='xsmall'):
+        visible = [uid for uid, (label, _) in groups.items()
+                   if query in label.casefold() or query in display_name(uid, label).casefold()]
+        with st.container(horizontal=True, gap='xsmall'):
             st.button('全选搜索结果' if query else '全选方案', on_click=set_case_selection,
-                      args=(selected_key, list(dict.fromkeys([*selected, *visible]))), disabled=not visible)
-            st.button('清空方案', on_click=set_case_selection, args=(selected_key, []), disabled=not selected)
-            st.button('恢复默认', on_click=reset_case_picker, args=(selected_key, defaults, names))
-            st.session_state.setdefault(SHOW_CLEAR_KEY, True)
-            show_clear = st.checkbox('显示无遮挡参考', key=SHOW_CLEAR_KEY, persist_state='session')
-        st.caption(f'已选 {len(selected)} / {len(names)} 项' + (f' · 搜索到 {len(visible)} 项' if query else ''))
+                      args=(list(dict.fromkeys([*selected, *visible])),), disabled=not visible)
+            st.button('清空方案', on_click=set_case_selection, args=([],), disabled=not selected)
+            st.button('恢复默认选组', on_click=set_case_selection, args=(defaults,))
         if not visible:
             st.info('找不到匹配的方案。')
-            return show_clear
-
-        with st.container(height=300 if len(visible) > 6 else 'content', border=False, gap='xsmall'):
-            for start in range(0, len(visible), 2):
-                columns = st.columns(2, gap='xsmall')
-                for column, uid in zip(columns, visible[start:start + 2]):
-                    name = names[uid]
-                    checkbox_key = f'checked:{selected_key}:{uid}'
-                    name_key = f'name:{uid}'
-                    st.session_state[checkbox_key] = uid in selected_set
-                    st.session_state.setdefault(name_key, name)
-                    with column.container(border=True, gap='xxsmall'):
-                        st.checkbox(name, key=checkbox_key, on_change=toggle_case,
-                                    args=(selected_key, uid, checkbox_key))
-                        st.text_input(f'{name}的显示名称', key=name_key, max_chars=120,
-                                      label_visibility='collapsed', persist_state='session')
-    return show_clear
+        columns = st.columns(3, gap='small')
+        for i, uid in enumerate(visible):
+            label, modes = groups[uid]
+            mode = next(iter(modes))
+            available = '像面 + 物面' if len(modes) == 2 else (
+                f'仅{SCENE_LABELS[mode]}' if mode in SCENE_LABELS else '场景未标注')
+            key = f'checked-group:{uid}'
+            st.session_state[key] = uid in selected
+            columns[i % len(columns)].checkbox(f'{label}（{available}）', key=key, on_change=toggle_case,
+                                               args=(uid, key), wrap=True)
+    if selected:
+        with st.expander('编辑显示名称'):
+            for uid in selected:
+                label = groups[uid][0]
+                key = f'group-name:{uid}'
+                st.session_state.setdefault(key, label)
+                st.text_input(label, key=key, max_chars=120, persist_state='session')
+    return scene, show_clear
 
 
 def catalog():
-    st.sidebar.header('场景与数据')
-    scene_filter = st.sidebar.segmented_control(
-        '场景筛选', list(SCENE_LABELS), format_func=SCENE_LABELS.get, default='全部', key='scene_filter',
-        help='像面（sensor）直接指定传感器场景，物面（object）按物距投影。',
-    ) or '全部'
-    selected_key = SELECTED_KEY if scene_filter == '全部' else f'{SELECTED_KEY}:{scene_filter}'
+    st.sidebar.header('数据来源')
     if RESULTS_DIR_KEY not in st.session_state:
         st.session_state[RESULTS_DIR_KEY] = str(default_results_root())
     directory = st.session_state[RESULTS_DIR_KEY].strip().strip('"')
@@ -212,20 +243,21 @@ def catalog():
             packs = st.file_uploader('上传 UDC Case 包', type='zip',
                                      accept_multiple_files=True, max_upload_size=MAX_PACKAGE_MIB)
 
-    names, paths, modes, imported = {}, {}, {}, {}
+    names, paths, identities, imported = {}, {}, {}, {}
     for folder in folders:
         uid = str(folder.resolve())
         parts = folder.relative_to(root).parts or (folder.parent.name, folder.name)
         try:
-            modes[uid] = load_scene_mode(folder, source_stamp(folder))
+            identities[uid] = load_scene_identity(folder, source_stamp(folder))
         except READ_ERRORS:
-            modes[uid] = 'object' if folder.parent.name == 'object' else None
+            identities[uid] = ('object' if folder.parent.name == 'object' else None, None)
+        mode = identities[uid][0]
         if folder.parent.name == 'object':
             parts = (folder.parent.parent.name, 'object', folder.name)
         elif len(parts) == 1 and folder.name in ('nk', 'specifiedTransmittance', 'direct'):
-            parts = (folder.parent.name, modes[uid] or 'sensor', folder.name)
-        elif len(parts) == 2 and modes[uid]:
-            parts = (parts[0], modes[uid], parts[1])
+            parts = (folder.parent.name, mode or 'sensor', folder.name)
+        elif len(parts) == 2 and mode:
+            parts = (parts[0], mode, parts[1])
         names[uid] = ' · '.join(parts)
         paths[uid] = folder
     local_imports = st.session_state.setdefault('local_result_imports', {})
@@ -233,9 +265,10 @@ def catalog():
         if uid not in names:
             names[uid] = name
             try:
-                modes[uid] = read_cached_case(package).conditions.get('scene_mode')
+                conditions = read_cached_case(package).conditions
+                identities[uid] = conditions.get('scene_mode'), conditions.get('scene_pair')
             except READ_ERRORS:
-                modes[uid] = None
+                identities[uid] = (None, None)
     for pack in packs:
         data = pack.getvalue()
         uid = 'pack:' + sha256(data).hexdigest()
@@ -245,54 +278,52 @@ def catalog():
             package_tab.error(f'{pack.name}：{error}')
             continue
         imported[uid] = case
-        modes[uid] = case.conditions.get('scene_mode')
+        identities[uid] = case.conditions.get('scene_mode'), case.conditions.get('scene_pair')
         names[uid] = f'{case.name} · 导入 ({uid[5:11]})'
     if not names:
         st.info('请在侧栏「数据导入」中选择结果目录或上传 Case 包。')
         st.stop()
-    names = {uid: name for uid, name in names.items() if scene_filter == '全部' or modes[uid] == scene_filter}
-    filtered_paths = {uid: folder for uid, folder in paths.items() if uid in names}
-    if not names:
-        if folders:
-            local_tab.info(f'本地目录没有符合「{SCENE_LABELS[scene_filter]}」筛选的结果。')
-        st.info(f'当前没有可比较的{SCENE_LABELS[scene_filter]}结果。')
-        st.stop()
-    if scene_filter == '全部':
-        preferred_names = ('case9 · sensor · nk', 'case9 · object · nk')
-        if not all(name in names.values() for name in preferred_names):
-            preferred_names = ('case7 · sensor · nk', 'case8 · sensor · nk')
-    else:
-        preferred_names = tuple(f'case{i} · {scene_filter} · nk' for i in range(9, 13))
-    preferred = [uid for name in preferred_names for uid, label in names.items() if label == name]
-    defaults = preferred or list(names)[:2]
-    previous = st.session_state.get(selected_key, defaults)
-    st.session_state[selected_key] = [uid for uid in previous if uid in names]
-    with local_tab:
-        if filtered_paths:
-            st.caption('本地结果可直接在主区勾选，也可在此打包。')
-            if scene_filter != '全部':
-                st.caption(f'当前仅列出{SCENE_LABELS[scene_filter]}结果。')
-            show_local_import(filtered_paths, names, local_imports, selected_key)
-        elif folders:
-            st.info(f'本地目录没有符合「{SCENE_LABELS[scene_filter]}」筛选的结果。')
+    groups, group_for = group_results(names, identities)
+    preferred = next((group_for[uid] for uid, name in names.items() if name == 'case9 · sensor · nk'), None)
+    defaults = [preferred] if preferred else list(groups)[:2]
+    previous = st.session_state.get(SELECTED_KEY, defaults)
+    set_case_selection(uid for uid in previous if uid in groups)
 
-    show_clear = show_case_picker(names, selected_key, defaults)
+    with local_tab:
+        if paths:
+            st.caption('本地方案可直接在主区选择，也可在此打包。')
+            show_local_import(paths, names, local_imports, group_for)
+
+    scene, show_clear = show_case_picker(groups, defaults)
     loaded = []
-    for uid in st.session_state[selected_key]:
-        try:
-            if uid in imported:
-                case = imported[uid]
-            elif uid in local_imports:
-                name, package = local_imports[uid]
-                case = read_imported_local_case(Path(uid), name, package)
-            else:
-                case = read_local_case(paths[uid], names[uid])
-        except READ_ERRORS as error:
-            st.error(f'{names[uid]}：{error}')
+    missing = []
+    for group in st.session_state[SELECTED_KEY]:
+        label, modes = groups[group]
+        name = display_name(group, label)
+        if scene != 'both' and scene not in modes:
+            missing.append(name)
             continue
-        display = st.session_state.get(f'name:{uid}', '').strip()
-        case.name = display or names[uid]
-        loaded.append(case)
+        members = modes.values() if scene == 'both' else [modes[scene]]
+        for uid in members:
+            try:
+                if uid in imported:
+                    case = imported[uid]
+                elif uid in local_imports:
+                    original, package = local_imports[uid]
+                    case = read_imported_local_case(Path(uid), original, package)
+                else:
+                    case = read_local_case(paths[uid], names[uid])
+            except READ_ERRORS as error:
+                st.error(f'{names[uid]}：{error}')
+                continue
+            conditions = dict(case.conditions)
+            if len(modes) == 2:
+                conditions['scene_pair'] = sha256(group.encode()).hexdigest()
+            else:
+                conditions.pop('scene_pair', None)
+            loaded.append(replace(case, name=name, conditions=conditions))
+    if missing:
+        st.warning(f'暂无{SCENE_LABELS[scene]}结果的已选方案：' + '、'.join(missing))
     return loaded, show_clear
 
 
